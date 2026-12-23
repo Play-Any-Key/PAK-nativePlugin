@@ -74,7 +74,7 @@ int tickToMs(int tick, double bpm, int resolution, int audioOffsetMs = 0) {
 namespace ChartParser {
 
 bool loadChart(const std::string &path, Chart &chart) {
-    // Parses a v1 chart file into rhythm-game timing and pitch data.
+    // Parses supported chart versions into rhythm-game timing and pitch data.
     std::ifstream file(path);
     if (!file)
         return false;
@@ -82,11 +82,19 @@ bool loadChart(const std::string &path, Chart &chart) {
     nlohmann::json root;
     file >> root;
 
+    // Verifies that this parser can interpret the chart schema version.
+    if (!root.contains("schemaVersion") || !root["schemaVersion"].is_string())
+        return false;
+
+    const std::string schemaVersion = root["schemaVersion"].get<std::string>();
+    if (schemaVersion != "0.1.0" && schemaVersion != "0.2.0" && schemaVersion != "0.2.1")
+        return false;
+
     const nlohmann::json &song = root["song"];
     const nlohmann::json &track = root["track"];
 
     chart = {};
-    chart.schemaVersion = root["schemaVersion"].get<std::string>();
+    chart.schemaVersion = schemaVersion;
     chart.songId = song["songId"].get<std::string>();
     chart.title = song["title"].get<std::string>();
     chart.artist = song["artist"].get<std::string>();
@@ -103,7 +111,53 @@ bool loadChart(const std::string &path, Chart &chart) {
     chart.tuning = track["tuning"].get<std::vector<std::string>>();
 
     for (const nlohmann::json &noteJson : root["notes"]) {
+        if ((schemaVersion == "0.2.0" || schemaVersion == "0.2.1") &&
+            noteJson["interpretation"] == "chord") {
+            if (noteJson.value("technique", "") == "cutting") {
+                ChartNote note = {};
+                note.interpretation = "chord";
+                note.technique = "cutting";
+                note.startTick = noteJson["startTick"].get<int>();
+                note.durationTick = noteJson["durationTick"].get<int>();
+                note.startMs = tickToMs(note.startTick, chart.bpm, chart.resolution, chart.audioOffsetMs);
+                note.durationMs = tickToMs(note.durationTick, chart.bpm, chart.resolution);
+                chart.notes.push_back(note);
+                continue;
+            }
+
+            const std::string chordId = noteJson["chordId"].get<std::string>();
+            for (const nlohmann::json &chordJson : track["chordDefinitions"]) {
+                if (chordJson["id"] != chordId)
+                    continue;
+
+                ChartNote note = {};
+                note.interpretation = "chord";
+                note.startTick = noteJson["startTick"].get<int>();
+                note.durationTick = noteJson["durationTick"].get<int>();
+                note.startMs = tickToMs(note.startTick, chart.bpm, chart.resolution, chart.audioOffsetMs);
+                note.durationMs = tickToMs(note.durationTick, chart.bpm, chart.resolution);
+                note.noteName = chordJson["symbol"].get<std::string>();
+                note.chordId = chordId;
+                note.strumTechnique = noteJson["strumTechnique"].get<std::string>();
+                note.technique = noteJson.value("technique", "");
+
+                for (const nlohmann::json &fingeringJson : chordJson["fingering"]) {
+                    int fret = fingeringJson["fret"].get<int>();
+                    if (fret < 0)
+                        continue;
+
+                    int stringNumber = fingeringJson["string"].get<int>();
+                    note.chordMidis.push_back(guitarNoteToMidi(chart.tuning, stringNumber, fret));
+                }
+
+                chart.notes.push_back(note);
+                break;
+            }
+            continue;
+        }
+
         ChartNote note = {};
+        note.interpretation = "single";
         note.startTick = noteJson["startTick"].get<int>();
         note.durationTick = noteJson["durationTick"].get<int>();
         note.stringNumber = noteJson["string"].get<int>();

@@ -1,7 +1,3 @@
-#include "ChartParser.h"
-
-#include "../src/main.h"
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -12,6 +8,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "../../src/ChartParser.h"
+#include "../../src/main.h"
 
 #ifdef _WIN32
 #include <conio.h>
@@ -24,18 +23,15 @@ struct PluginApi {
 #ifdef _WIN32
     HMODULE module;
 #endif
-    int (*Initialize)(unsigned int,
-                      unsigned int,
-                      unsigned int,
-                      unsigned int,
-                      unsigned int,
-                      unsigned int);
+    int (*Initialize)(
+        unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int);
     int (*LoadChart)(const char *);
     int (*StartSession)(void);
     void (*StopSession)(void);
     void (*SetDSPParams)(float, float, float);
     int (*PollJudgeEvent)(JudgeEvent *);
     int (*GetAudioStats)(AudioStats *);
+    int (*GetSongSyncInfo)(SongSyncInfo *);
     void (*Shutdown)(void);
 };
 
@@ -88,8 +84,7 @@ std::string makeTimingCue(double remainSeconds) {
         filled = 4;
 
     std::string cue;
-    for (int i = 0; i < 4; i++)
-        cue += i < filled ? "[#]" : "[ ]";
+    for (int i = 0; i < 4; i++) cue += i < filled ? "[#]" : "[ ]";
     return cue;
 }
 
@@ -101,6 +96,8 @@ const char *judgeResultText(int result) {
         return "Good";
     if (result == JudgeResult_Bad)
         return "Bad";
+    if (result == JudgeResult_Wrong)
+        return "Wrong";
     return "Miss";
 }
 
@@ -108,9 +105,8 @@ std::string formatJudgeEvent(const JudgeEvent &event) {
     // Builds one display string from a plugin judge event.
     std::ostringstream text;
     text << judgeResultText(event.result) << " (" << std::showpos << std::fixed
-         << std::setprecision(1) << event.errorMs << std::noshowpos << " ms, "
-         << event.noteName;
-    if (event.result == JudgeResult_Miss && event.detectedMidi != event.targetMidi)
+         << std::setprecision(1) << event.errorMs << std::noshowpos << " ms, " << event.noteName;
+    if (event.result == JudgeResult_Wrong)
         text << ", MIDI " << event.detectedMidi << "/" << event.targetMidi;
     text << ")";
     return text.str();
@@ -131,16 +127,20 @@ void printHud(ClientState *state, const AudioStats &stats) {
     if (state->nextNoteIndex < (int)state->chart.notes.size()) {
         const ChartParser::ChartNote &note = state->chart.notes[state->nextNoteIndex];
         double remainSeconds = (note.startMs - stats.chartTimeMs) / 1000.0;
-        std::cout << " | N " << state->nextNoteIndex + 1 << "/" << state->chart.notes.size() << " S"
-                  << note.stringNumber << " F" << note.fret << " " << note.noteName << " "
-                  << makeTimingCue(remainSeconds);
+        std::cout << " | N " << state->nextNoteIndex + 1 << "/" << state->chart.notes.size() << " ";
+        if (note.interpretation == "chord")
+            std::cout << note.noteName << " ";
+        else
+            std::cout << "S" << note.stringNumber << " F" << note.fret << " " << note.noteName
+                      << " ";
+        std::cout << makeTimingCue(remainSeconds);
     } else {
         std::cout << " | N finished";
     }
 
-    std::cout << " | Last " << shortenText(state->lastResult, 32) << " | P "
-              << stats.nextNoteIndex << "/" << stats.totalNotes << " DA "
-              << stats.droppedAudioBlocks << " DE " << stats.droppedJudgeEvents << std::flush;
+    std::cout << " | Last " << shortenText(state->lastResult, 32) << " | P " << stats.nextNoteIndex
+              << "/" << stats.totalNotes << " DA " << stats.droppedAudioBlocks << " DE "
+              << stats.droppedJudgeEvents << std::flush;
 }
 
 void printSummary(ClientState *state) {
@@ -148,9 +148,13 @@ void printSummary(ClientState *state) {
     std::cout << "\n\nResult\n";
     for (int i = 0; i < (int)state->chart.notes.size(); i++) {
         const ChartParser::ChartNote &note = state->chart.notes[i];
-        std::cout << std::setw(2) << i + 1 << ". "
-                  << "string " << note.stringNumber << ", fret " << note.fret << ", "
-                  << note.noteName << " @ " << formatSeconds(note.startMs / 1000.0) << " -> "
+        std::cout << std::setw(2) << i + 1 << ". ";
+        if (note.interpretation == "chord")
+            std::cout << note.noteName;
+        else
+            std::cout << "string " << note.stringNumber << ", fret " << note.fret << ", "
+                      << note.noteName;
+        std::cout << " @ " << formatSeconds(note.startMs / 1000.0) << " -> "
                   << state->noteResults[i] << "\n";
     }
     std::cout << std::flush;
@@ -225,6 +229,8 @@ bool loadPlugin(const std::string &dllPath, PluginApi *plugin) {
         return false;
     if (!loadPluginFunction(plugin, "GetAudioStats", &plugin->GetAudioStats))
         return false;
+    if (!loadPluginFunction(plugin, "GetSongSyncInfo", &plugin->GetSongSyncInfo))
+        return false;
     if (!loadPluginFunction(plugin, "Shutdown", &plugin->Shutdown))
         return false;
 
@@ -261,8 +267,12 @@ void applyJudgeEvent(ClientState *state, const JudgeEvent &event) {
 
 int main(int argc, char *argv[]) {
     unsigned int channels, fs, oDevice = 0, iDevice = 0, iOffset = 0, oOffset = 0;
-    std::string chartPath = "assets/charts/simple_chromatic_001.json";
-    std::string dllPath = "out/build/ninja-debug/PAKNativePlugin.dll";
+    std::string chartPath = "assets/charts/PAK - Night.json";
+#ifdef PAK_DEFAULT_DLL_PATH
+    std::string dllPath = PAK_DEFAULT_DLL_PATH;
+#else
+    std::string dllPath = "PAKNativePlugin.dll";
+#endif
 
     // Minimal command-line checking.
     if (argc < 3 || argc > 9)
@@ -302,6 +312,8 @@ int main(int argc, char *argv[]) {
     }
 
     int result = 0;
+    SongSyncInfo songInfo = {};
+    std::chrono::steady_clock::time_point lastSyncCheck = {};
     if (plugin.Initialize(channels, fs, iDevice, oDevice, iOffset, oOffset) != 0) {
         std::cout << "Plugin Initialize failed." << std::endl;
         result = 1;
@@ -314,11 +326,19 @@ int main(int argc, char *argv[]) {
         goto cleanup;
     }
 
+    if (plugin.GetSongSyncInfo(&songInfo) != 0) {
+        std::cout << "Plugin GetSongSyncInfo failed." << std::endl;
+        result = 1;
+        goto cleanup;
+    }
+
     plugin.SetDSPParams(4.0f, 0.5f, 0.2f);
 
     std::cout << "\nLoaded client chart: " << state.chart.title << " / " << state.chart.difficulty
               << "\n";
     std::cout << "Loaded plugin DLL : " << dllPath << "\n";
+    std::cout << "Chart audio       : " << songInfo.audioFile << "\n";
+    std::cout << "Song playback     : native DLL output\n";
     std::cout << "Running ... press <enter> to quit.\n";
 
     if (plugin.StartSession() != 0) {
@@ -327,14 +347,24 @@ int main(int argc, char *argv[]) {
         goto cleanup;
     }
 
+    lastSyncCheck = std::chrono::steady_clock::now();
     while (!enterPressed()) {
         AudioStats stats = {};
         if (plugin.GetAudioStats(&stats) != 0)
             break;
 
+        if (plugin.GetSongSyncInfo(&songInfo) != 0)
+            break;
+
+        auto now = std::chrono::steady_clock::now();
+        if (now - lastSyncCheck >= std::chrono::milliseconds(500)) {
+            std::cout << "\nSong time: " << (int)songInfo.songTimeMs << " ms (native DLL output)"
+                      << std::flush;
+            lastSyncCheck = now;
+        }
+
         JudgeEvent event = {};
-        while (plugin.PollJudgeEvent(&event))
-            applyJudgeEvent(&state, event);
+        while (plugin.PollJudgeEvent(&event)) applyJudgeEvent(&state, event);
 
         if (stats.chartTimeMs < 0.0) {
             printCountdown(stats.chartTimeMs);
